@@ -487,6 +487,12 @@ MA.config = {
     "rafaelcarlos.poa@gmail.com"
   ],
 
+  /* Perfis de administração: entram com a pontuação máxima (todos os cursos concluídos)
+   * e aparecem no ranking numa linha "ADM", fora da disputa de posições. */
+  admShowcaseEmails: [
+    "rafaelcarlos.poa@gmail.com"
+  ],
+
   /* Restringe o login a domínios (ex.: ["mashagroup.com.br"]). Vazio = qualquer conta Google. */
   allowedDomains: [],
 
@@ -1665,6 +1671,7 @@ MA.gamification = (function () {
   function rank(entries, opts) {
     opts = opts || {};
     var list = entries.filter(function (e) {
+      if (e.adm) return false; /* ADM fica fora da disputa de posições */
       var eu = (e.units && e.units.length) ? e.units : [e.unit];
       if (opts.unit && opts.unit !== "all" && eu.indexOf(opts.unit) < 0) return false;
       return true;
@@ -2697,13 +2704,60 @@ MA.engine = (function () {
       if (conf.adminEmails.indexOf(u.email) >= 0) u.role = "admin";
       u.lastSeen = Date.now();
       if (authUser.photo && !u.photo) u.photo = authUser.photo;
-      return MA.store.saveUser(u).then(function () {
-        return MA.store.getProgress(u.uid).then(function (p) {
-          setState(u, p);
-          return syncLeaderboard().then(function () { return u; });
+      return MA.store.getProgress(u.uid).then(function (p) {
+        setState(u, p);
+        applyAdmShowcase(u, p);
+        return MA.store.saveUser(u).then(function () {
+          var pending = p.__admCerts || [];
+          delete p.__admCerts;
+          return Promise.all([MA.store.saveProgress(p)].concat(pending.map(function (c) { return MA.store.saveCertificate(c); })))
+            .then(function () { return syncLeaderboard(); })
+            .then(function () { return u; });
         });
       });
     });
+  }
+
+  /* Perfil ADM: marca todos os cursos como concluídos e leva os pontos ao máximo.
+   * Roda de forma idempotente: só completa o que ainda falta. */
+  function applyAdmShowcase(u, p) {
+    var list = cfg().admShowcaseEmails || [];
+    if (list.indexOf(u.email) < 0) return;
+    u.adm = true;
+    var pts = cfg().points;
+    var total = pts.firstLoginBonus;
+    var now = Date.now();
+    p.__admCerts = [];
+    C.all().filter(function (c) { return !c.custom; }).forEach(function (course) {
+      var cp = p.courses[course.id] || (p.courses[course.id] = MA.store.newCourseProgress());
+      cp.modulesDone = cp.modulesDone || {};
+      course.modules.forEach(function (m) {
+        m.lessons.forEach(function (l) {
+          var e = cp.lessons[l.id] || (cp.lessons[l.id] = {});
+          if (!e.doneAt) e.doneAt = now;
+          var qs = (l.check || []).length;
+          e.quick = { correct: qs, total: qs };
+          total += pts.lesson + qs * pts.quickCheckCorrect;
+        });
+        if (!cp.modulesDone[m.id]) cp.modulesDone[m.id] = now;
+        total += pts.module;
+      });
+      cp.exam = cp.exam || { attempts: 0, best: 0, history: [] };
+      cp.exam.passed = true;
+      cp.exam.best = 100;
+      cp.exam.attempts = Math.max(cp.exam.attempts || 0, 1);
+      cp.exam.lastAt = cp.exam.lastAt || now;
+      total += G.examPoints(100, true) + pts.course;
+      if (!cp.completedAt) {
+        cp.completedAt = now;
+        var cert = buildCertificate(course, cp);
+        cp.certCode = cert.code;
+        p.__admCerts.push(cert);
+      }
+    });
+    if (u.points < total) u.points = total;
+    u.level = G.levelFor(u.points).id;
+    G.newBadges(u, p).forEach(function (b) { u.badges[b.id] = now; });
   }
 
   /* ---------- Estúdio: cursos dos líderes ---------- */
@@ -2746,7 +2800,7 @@ MA.engine = (function () {
     var u = state.user;
     if (!u) return Promise.resolve();
     return MA.store.saveLeaderboard({
-      uid: u.uid, name: u.name, unit: u.unit, units: C.unitsOf(u), cargo: u.cargo, photo: u.photo || "",
+      uid: u.uid, name: u.name, unit: u.unit, units: C.unitsOf(u), cargo: u.cargo, photo: u.photo || "", adm: !!u.adm,
       points: u.points, monthPoints: state.progress ? state.progress.monthPoints : {}
     });
   }
@@ -12660,11 +12714,27 @@ MA.views.ranking = function () {
       ]));
     });
 
+    /* Perfis ADM: linha própria, fora da disputa de posições. */
+    var adms = data.filter(function (e) { return e.adm; });
+    if (filters.unit !== "all") {
+      adms = adms.filter(function (e) { var eu = (e.units && e.units.length) ? e.units : [e.unit]; return eu.indexOf(filters.unit) >= 0; });
+    }
+    function admRows() { adms.forEach(function (e) {
+      var score = filters.month ? ((e.monthPoints || {})[U.monthKey()] || 0) : (e.points || 0);
+      table.appendChild(el("div", { class: "rank-row me" }, [
+        el("span", { class: "pos" }, "ADM"),
+        el("span", { class: "grow name" }, [MA.layout.avatar({ name: e.name, photo: e.photo }, "sm"), " " + e.name]),
+        el("span", { class: "hide-sm muted" }, "Administração"),
+        el("strong", null, String(score))
+      ]));
+    }); }
+
     var header = el("div", { class: "rank-row head" }, [
       el("span", null, "Pos."), el("span", { class: "grow" }, "Colaborador"),
       el("span", { class: "hide-sm" }, "Unidade"), el("span", null, "Pontos")
     ]);
     table.appendChild(header);
+    admRows();
     list.forEach(function (r) {
       table.appendChild(el("div", { class: "rank-row" + (r.uid === me.uid ? " me" : "") }, [
         el("span", { class: "pos" }, medal(r.position)),
@@ -12676,7 +12746,12 @@ MA.views.ranking = function () {
     if (!list.length) table.appendChild(MA.layout.empty("Sem pontuação neste filtro"));
 
     var pos = list.filter(function (r) { return r.uid === me.uid; })[0];
-    if (pos) {
+    if (me.adm) {
+      mine.appendChild(el("p", null, [
+        "Seu perfil está na posição ", el("strong", null, "ADM"), ": fora da disputa do ranking, com ",
+        el("strong", null, me.points + " pontos"), "."
+      ]));
+    } else if (pos) {
       mine.appendChild(el("p", null, [
         "Você está em ", el("strong", null, pos.position + "º lugar"), " com ", el("strong", null, pos.score + " pontos"),
         list.length > 1 && pos.position > 1
