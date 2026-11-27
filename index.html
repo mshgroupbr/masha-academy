@@ -975,6 +975,9 @@ MA.meta = {
   /* Cursos Premium: todos veem, mas só acessa quem atinge o nível mínimo (Profissional = 400 pts). Líderes e admin têm acesso livre. */
   premium: { minPoints: 400 },
 
+  /* Cargos que veem as MEDIDAS (ml/g/doses) nos cursos de bar e drinks. Os demais (ex.: garçom) veem só os ingredientes. Administrador vê tudo. */
+  medidasCargos: ["barman", "barback", "lider_bar"],
+
   /* Cargos. nivel3 = entrada, nivel1 = topo. */
   cargos: [
     {
@@ -1387,6 +1390,76 @@ MA.catalog = (function () {
     });
   }
 
+  /* ---------- Medidas dos drinks: só para o bar ---------- */
+  /* Quem não é do bar (ex.: garçom) vê as receitas SEM as quantidades (ml/g/doses). */
+  var MEASURE_COURSES = ["bar", "drinks-texas", "drinks-cali"];
+  var origCourses = {};
+  var roleCache = {};
+
+  function canSeeMeasures(user) {
+    if (!user) return false;
+    if (user.role === "admin") return true;
+    return ((MA.meta && MA.meta.medidasCargos) || []).indexOf(user.cargo) >= 0;
+  }
+
+  var MEAS_Q = /\d+\s?(ml|cl|g|kg)\b|\bml\b|quantos|quantas|\bdoses?\b|medida/i;
+  function hasMeasure(q) { return MEAS_Q.test(JSON.stringify(q)); }
+
+  function stripText(s, isBar) {
+    if (typeof s !== "string") return s;
+    if (isBar) s = s.replace(/\s*\((?:ex\.?:?)[^)]*\)/gi, "");
+    s = s.replace(/\s*e\s+\*\*medidas em ml ou g\*\*/gi, "");
+    s = s.replace(/\b\d+(?:[.,]\d+)?\s?(?:ml|cl|g|kg)\b\s*/gi, "");
+    s = s.replace(/,\s*medidas\b/gi, "").replace(/\s+e\s+medidas\b/gi, "").replace(/\s{2,}/g, " ").trim();
+    return s;
+  }
+
+  function sanitizeCourse(orig) {
+    var c = JSON.parse(JSON.stringify(orig));
+    var isBar = c.id === "bar";
+    ["title", "subtitle", "description"].forEach(function (k) { if (c[k]) c[k] = stripText(c[k], false); });
+    c.modules.forEach(function (m) {
+      m.lessons.forEach(function (l) {
+        l.blocks = (l.blocks || []).filter(function (b) {
+          if (b.t !== "callout") return true;
+          var txt = String(b.x || "");
+          if (isBar) return !/\d+\s?(ml|cl)\b/i.test(txt);
+          return !/jigger|\bdose/i.test(txt);
+        }).map(function (b) {
+          if (b.t === "table") {
+            b.head = (b.head || []).map(function (x) { return stripText(x, false); });
+            b.rows = (b.rows || []).map(function (r) { return r.map(function (x) { return stripText(x, isBar); }); });
+          } else if (b.t === "p") {
+            b.x = stripText(b.x, isBar);
+          }
+          return b;
+        });
+        if (l.check) l.check = l.check.filter(function (q) { return !hasMeasure(q); });
+      });
+    });
+    if (c.exam && c.exam.questions) {
+      c.exam.questions = c.exam.questions.filter(function (q) { return !hasMeasure(q); });
+      if (c.exam.count) c.exam.count = Math.min(c.exam.count, c.exam.questions.length);
+    }
+    return c;
+  }
+
+  /* Troca, na lista de cursos, as versões "sem medidas" ou completas conforme o cargo da pessoa. */
+  function applyRoleView(user) {
+    enrich();
+    var full = canSeeMeasures(user);
+    for (var i = 0; i < MA.courses.length; i++) {
+      var id = MA.courses[i].id;
+      if (MEASURE_COURSES.indexOf(id) < 0) continue;
+      if (!origCourses[id]) origCourses[id] = MA.courses[i];
+      if (full) MA.courses[i] = origCourses[id];
+      else {
+        if (!roleCache[id]) roleCache[id] = sanitizeCourse(origCourses[id]);
+        MA.courses[i] = roleCache[id];
+      }
+    }
+  }
+
   /* Valida a estrutura dos cursos (usado em testes e no painel admin). */
   function validate() {
     var problems = [];
@@ -1440,7 +1513,7 @@ MA.catalog = (function () {
     nextLesson: nextLesson, moduleDone: moduleDone,
     trailFor: trailFor, isRequiredFor: isRequiredFor, trailProgress: trailProgress,
     isPremium: isPremium, premiumMin: premiumMin, premiumList: premiumList, isUnlocked: isUnlocked,
-    search: search, visible: visible, enrich: enrich, validate: validate, questionOk: questionOk
+    search: search, visible: visible, enrich: enrich, applyRoleView: applyRoleView, canSeeMeasures: canSeeMeasures, validate: validate, questionOk: questionOk
   };
 })();
 </script>
@@ -2645,6 +2718,7 @@ MA.engine = (function () {
   function setState(user, progress) {
     state.user = user;
     state.progress = progress;
+    if (user && MA.catalog && MA.catalog.applyRoleView) MA.catalog.applyRoleView(user);
   }
 
   function user() { return state.user; }
@@ -2945,6 +3019,7 @@ MA.engine = (function () {
   function updateProfile(fields) {
     var u = state.user;
     Object.keys(fields).forEach(function (k) { u[k] = fields[k]; });
+    MA.catalog.applyRoleView(u);
     return persist();
   }
 
@@ -2956,6 +3031,7 @@ MA.engine = (function () {
     u.units = units;
     u.unit = units[0];
     u.cargo = cargo;
+    MA.catalog.applyRoleView(u);
     u.onboarded = true;
     if (firstTime) award(cfg().points.firstLoginBonus, "Bônus de boas-vindas", events);
     return persist().then(function () { return events; });
