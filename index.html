@@ -1039,7 +1039,7 @@ MA.meta = {
       proximo: "lider_bar"
     },
     {
-      id: "lider_bar", name: "Líder de Bar", group: "fora", area: "Bar",
+      id: "lider_bar", name: "Chefe de Bar", group: "fora", area: "Bar",
       resumo: "Conduz o bar: escala, padrão dos drinks, compras de bebidas, CMV do bar e formação da equipe.",
       criterios: [], obrigatorios: [], proximo: ""
     },
@@ -1277,19 +1277,40 @@ MA.catalog = (function () {
 
   /* ---------- Trilhas ---------- */
   /* unitId: undefined = usa a unidade do usuário logado (se for o mesmo cargo); null = sem unidade. */
+  /* Unidades da pessoa: aceita o campo novo `units` (até 2) ou o antigo `unit`. */
+  function unitsOf(user) {
+    if (!user) return [];
+    if (user.units && user.units.length) return user.units.slice();
+    return user.unit ? [user.unit] : [];
+  }
+
+  function unitLabel(user, short) {
+    var list = unitsOf(user);
+    if (!list.length) return "—";
+    return list.map(function (id) { var u = unit(id); return short ? u.short : u.name; }).join(" + ");
+  }
+
+  /* unitId: id, lista de ids, undefined (usa as unidades do usuário logado) ou null. */
   function trailFor(cargoId, unitId) {
     if (unitId === undefined) {
       var cu = MA.engine && MA.engine.user && MA.engine.user();
-      unitId = cu && cu.cargo === cargoId ? cu.unit : null;
+      unitId = cu && cu.cargo === cargoId ? unitsOf(cu) : null;
     }
+    var unitIds = Array.isArray(unitId) ? unitId : (unitId ? [unitId] : []);
     var base = MA.meta.baseTrail.slice();
     var spec = (MA.meta.trails[cargoId] || []).slice();
-    var ut = (unitId && MA.meta.unitTrails[unitId] && MA.meta.unitTrails[unitId][cargoId]) || {};
+    var ut = { required: [], recommended: [] };
+    unitIds.forEach(function (uid) {
+      var t = (MA.meta.unitTrails[uid] && MA.meta.unitTrails[uid][cargoId]) || {};
+      ut.required = ut.required.concat(t.required || []);
+      ut.recommended = ut.recommended.concat(t.recommended || []);
+    });
     var customReq = [], customRec = [];
     MA.courses.forEach(function (c) {
       if (!c.custom || c.status !== "published" || !c.target) return;
       if ((c.target.cargos || []).indexOf(cargoId) < 0) return;
-      if (unitId && c.target.units && c.target.units.length && c.target.units.indexOf(unitId) < 0) return;
+      if (unitIds.length && c.target.units && c.target.units.length &&
+          !unitIds.some(function (x) { return c.target.units.indexOf(x) >= 0; })) return;
       (c.target.required ? customReq : customRec).push(c.id);
     });
     var required = U.unique(base.concat(spec, ut.required || [], customReq)).filter(function (id) { return !!get(id); });
@@ -1322,7 +1343,8 @@ MA.catalog = (function () {
     if (user.role === "admin" || c.authorUid === user.uid) return true;
     if (c.status !== "published" || !c.target) return false;
     if ((c.target.cargos || []).indexOf(user.cargo) < 0) return false;
-    return !(c.target.units && c.target.units.length && c.target.units.indexOf(user.unit) < 0);
+    return !(c.target.units && c.target.units.length &&
+      !unitsOf(user).some(function (x) { return c.target.units.indexOf(x) >= 0; }));
   }
 
   /* ---------- Premium ---------- */
@@ -1413,7 +1435,7 @@ MA.catalog = (function () {
   }
 
   return {
-    all: all, get: get, category: category, cargo: cargo, unit: unit,
+    all: all, get: get, category: category, cargo: cargo, unit: unit, unitsOf: unitsOf, unitLabel: unitLabel,
     lessonsOf: lessonsOf, lessonCount: lessonCount, findLesson: findLesson,
     totalMinutes: totalMinutes, courseHours: courseHours,
     courseProgress: courseProgress, lessonsDone: lessonsDone, percent: percent,
@@ -1574,7 +1596,7 @@ MA.gamification = (function () {
       desc: "Concluiu todos os cursos obrigatórios do seu cargo.",
       check: function (c) {
         if (!c.user.cargo) return false;
-        var trail = MA.catalog.trailFor(c.user.cargo, c.user.unit).required;
+        var trail = MA.catalog.trailFor(c.user.cargo, MA.catalog.unitsOf(c.user)).required;
         return trail.length > 0 && hasAll(c.done, trail);
       }
     },
@@ -1643,7 +1665,8 @@ MA.gamification = (function () {
   function rank(entries, opts) {
     opts = opts || {};
     var list = entries.filter(function (e) {
-      if (opts.unit && opts.unit !== "all" && e.unit !== opts.unit) return false;
+      var eu = (e.units && e.units.length) ? e.units : [e.unit];
+      if (opts.unit && opts.unit !== "all" && eu.indexOf(opts.unit) < 0) return false;
       return true;
     }).map(function (e) {
       var score = opts.month ? ((e.monthPoints || {})[U.monthKey()] || 0) : (e.points || 0);
@@ -1852,6 +1875,7 @@ MA.store = (function () {
       email: (profile.email || "").toLowerCase(),
       photo: profile.photo || "",
       unit: profile.unit || "",
+      units: profile.units || (profile.unit ? [profile.unit] : []),
       cargo: profile.cargo || "",
       role: profile.role || "colab",
       points: 0,
@@ -2722,7 +2746,7 @@ MA.engine = (function () {
     var u = state.user;
     if (!u) return Promise.resolve();
     return MA.store.saveLeaderboard({
-      uid: u.uid, name: u.name, unit: u.unit, cargo: u.cargo, photo: u.photo || "",
+      uid: u.uid, name: u.name, unit: u.unit, units: C.unitsOf(u), cargo: u.cargo, photo: u.photo || "",
       points: u.points, monthPoints: state.progress ? state.progress.monthPoints : {}
     });
   }
@@ -2877,7 +2901,7 @@ MA.engine = (function () {
       hours: C.courseHours(course),
       percent: cp.exam.best,
       unit: u.unit,
-      unitName: C.unit(u.unit).name,
+      unitName: C.unitLabel(u),
       cargoName: cargo ? cargo.name : "",
       issuedAt: Date.now()
     };
@@ -2894,7 +2918,9 @@ MA.engine = (function () {
     var u = state.user;
     var events = [];
     var firstTime = !u.onboarded;
-    u.unit = unit;
+    var units = Array.isArray(unit) ? unit.slice(0, 2) : [unit];
+    u.units = units;
+    u.unit = units[0];
     u.cargo = cargo;
     u.onboarded = true;
     if (firstTime) award(cfg().points.firstLoginBonus, "Bônus de boas-vindas", events);
@@ -11381,7 +11407,7 @@ MA.views.onboarding = function () {
   var U = MA.util;
   var el = U.el;
   var u = MA.engine.user();
-  var sel = { unit: u.unit || "", cargo: u.cargo || "" };
+  var sel = { units: MA.catalog.unitsOf(u), cargo: u.cargo || "" };
   var host = el("div", { class: "onboard" });
 
   function choice(items, key, render) {
@@ -11396,9 +11422,30 @@ MA.views.onboarding = function () {
     return grid;
   }
 
+  /* Escolha de unidades: pode marcar até 2 (ex.: Texas e Cali). */
+  function unitChoice() {
+    var grid = el("div", { class: "choice-grid" });
+    MA.config.units.forEach(function (it) {
+      var on = sel.units.indexOf(it.id) >= 0;
+      grid.appendChild(el("button", {
+        type: "button",
+        class: "choice" + (on ? " selected" : ""),
+        "aria-pressed": on ? "true" : "false",
+        onclick: function () {
+          var at = sel.units.indexOf(it.id);
+          if (at >= 0) sel.units.splice(at, 1);
+          else if (sel.units.length >= 2) { U.toast("Você pode escolher até 2 casas.", "info"); return; }
+          else sel.units.push(it.id);
+          draw();
+        }
+      }, [el("strong", null, (on ? "✓ " : "") + it.name)]));
+    });
+    return grid;
+  }
+
   function trailPreview() {
     if (!sel.cargo) return null;
-    var trail = MA.catalog.trailFor(sel.cargo, sel.unit);
+    var trail = MA.catalog.trailFor(sel.cargo, sel.units);
     var box = el("div", { class: "trail-preview" }, [
       el("h3", null, "Sua trilha de aprendizado"),
       el("p", { class: "muted" }, trail.required.length + " cursos obrigatórios e " + trail.recommended.length + " recomendados.")
@@ -11423,9 +11470,8 @@ MA.views.onboarding = function () {
     host.appendChild(el("p", { class: "muted" }, "Conte onde você trabalha e qual é o seu cargo. Assim montamos a trilha certa para você."));
 
     host.appendChild(el("h3", null, "1. Onde você trabalha?"));
-    host.appendChild(choice(MA.config.units, "unit", function (it) {
-      return [el("strong", null, it.name)];
-    }));
+    host.appendChild(el("p", { class: "muted" }, "Se trabalha em mais de uma casa (por exemplo, Texas e Cali), marque as duas."));
+    host.appendChild(unitChoice());
 
     host.appendChild(el("h3", null, "2. Qual é o seu cargo?"));
     host.appendChild(choice(MA.meta.cargos, "cargo", function (it) {
@@ -11437,9 +11483,9 @@ MA.views.onboarding = function () {
 
     host.appendChild(el("div", { class: "form-actions" }, [
       el("button", {
-        class: "btn primary lg", disabled: sel.unit && sel.cargo ? null : "",
+        class: "btn primary lg", disabled: sel.units.length && sel.cargo ? null : "",
         onclick: function () {
-          MA.engine.finishOnboarding(sel.unit, sel.cargo).then(function (events) {
+          MA.engine.finishOnboarding(sel.units, sel.cargo).then(function (events) {
             MA.engine.announce(events);
             MA.layout.mount();
             MA.router.go("/");
@@ -11711,8 +11757,8 @@ MA.views.dashboard = function () {
       el("p", { class: "eyebrow" }, greet + ", " + U.firstName(user.name)),
       el("h2", null, nextAction ? "Pronto para o próximo passo?" : "Você concluiu toda a sua trilha!"),
       el("p", { class: "muted" }, cargo
-        ? cargo.name + " · " + C.unit(user.unit).name
-        : C.unit(user.unit).name),
+        ? cargo.name + " · " + C.unitLabel(user)
+        : C.unitLabel(user)),
       nextAction || el("a", { class: "btn primary lg", href: "#/cursos" }, "Explorar outros cursos")
     ]),
     el("div", { class: "hero-level" }, [
@@ -12781,7 +12827,7 @@ MA.views.profile = function () {
       el("p", null, [
         el("span", { class: "tag" }, cargo ? cargo.name : "Cargo não informado"),
         " ",
-        el("span", { class: "tag" }, C.unit(user.unit).name),
+        el("span", { class: "tag" }, C.unitLabel(user)),
         " ",
         el("span", { class: "tag" }, MA.meta.roles.filter(function (r) { return r.id === user.role; })[0].name)
       ])
@@ -12805,9 +12851,12 @@ MA.views.profile = function () {
   ]));
 
   /* ---------- Edição de lotação ---------- */
-  var unitSel = el("select", { id: "pf-unit" }, MA.config.units.map(function (u) {
-    return el("option", { value: u.id, selected: user.unit === u.id ? "" : null }, u.name);
-  }));
+  var myUnits = C.unitsOf(user);
+  var unitBoxes = MA.config.units.map(function (u) {
+    var cb = el("input", { type: "checkbox", value: u.id, checked: myUnits.indexOf(u.id) >= 0 ? "" : null });
+    return el("label", { class: "check-line" }, [cb, " " + u.name]);
+  });
+  var unitSel = el("div", { id: "pf-unit" }, unitBoxes);
   var cargoSel = el("select", { id: "pf-cargo" }, MA.meta.cargos.map(function (c) {
     return el("option", { value: c.id, selected: user.cargo === c.id ? "" : null }, c.name);
   }));
@@ -12822,7 +12871,10 @@ MA.views.profile = function () {
       el("button", {
         class: "btn primary",
         onclick: function () {
-          MA.engine.updateProfile({ unit: unitSel.value, cargo: cargoSel.value }).then(function () {
+          var chosen = [].slice.call(unitSel.querySelectorAll("input:checked")).map(function (i) { return i.value; });
+          if (!chosen.length) { U.toast("Marque ao menos uma casa.", "error"); return; }
+          if (chosen.length > 2) { U.toast("Escolha no máximo 2 casas.", "error"); return; }
+          MA.engine.updateProfile({ unit: chosen[0], units: chosen, cargo: cargoSel.value }).then(function () {
             U.toast("Dados atualizados.", "success");
             MA.layout.refresh();
             MA.router.resolve();
@@ -13509,7 +13561,7 @@ MA.views.admin = function (ctx) {
 
   function userStats(u) {
     var p = progressOf(u.uid);
-    var trail = C.trailProgress(p, u.cargo, u.unit);
+    var trail = C.trailProgress(p, u.cargo, C.unitsOf(u));
     var lessons = 0, minutes = 0;
     C.all().forEach(function (c) {
       C.lessonsOf(c).forEach(function (x) {
@@ -13529,7 +13581,8 @@ MA.views.admin = function (ctx) {
     return data.users.filter(function (u) {
       if (!u.onboarded) return false;
       if (isAdmin || !Array.isArray(leaderScope)) return true;
-      return leaderScope.indexOf(u.cargo) >= 0 && u.unit === MA.engine.user().unit;
+      return leaderScope.indexOf(u.cargo) >= 0 &&
+        C.unitsOf(u).some(function (x) { return C.unitsOf(MA.engine.user()).indexOf(x) >= 0; });
     });
   }
 
@@ -13570,7 +13623,7 @@ MA.views.admin = function (ctx) {
     ]));
 
     var byUnit = MA.config.units.map(function (un) {
-      var list = users.filter(function (u) { return u.unit === un.id; });
+      var list = users.filter(function (u) { return C.unitsOf(u).indexOf(un.id) >= 0; });
       return {
         label: un.name + " (" + list.length + ")",
         value: Math.round(avg(list.map(function (u) { return userStats(u).trail.percent; })))
@@ -13618,7 +13671,7 @@ MA.views.admin = function (ctx) {
     function draw() {
       var q = U.normalize(filters.q);
       var list = activeUsers().filter(function (u) {
-        if (filters.unit !== "all" && u.unit !== filters.unit) return false;
+        if (filters.unit !== "all" && C.unitsOf(u).indexOf(filters.unit) < 0) return false;
         if (filters.cargo !== "all" && u.cargo !== filters.cargo) return false;
         if (q && U.normalize(u.name + " " + u.email).indexOf(q) < 0) return false;
         return true;
@@ -13631,7 +13684,7 @@ MA.views.admin = function (ctx) {
         var s = userStats(u);
         return el("tr", { onclick: function () { detail(u); } }, [
           el("td", null, [el("strong", null, u.name), el("br"), el("small", { class: "muted" }, u.email)]),
-          el("td", null, C.unit(u.unit).short),
+          el("td", null, C.unitLabel(u, true)),
           el("td", null, C.cargo(u.cargo) ? C.cargo(u.cargo).name : "—"),
           el("td", null, [
             el("div", { class: "bar slim" }, el("span", { style: { width: s.trail.percent + "%" } })),
@@ -13664,7 +13717,7 @@ MA.views.admin = function (ctx) {
     var p = progressOf(u.uid);
     var content = el("div");
     var list = el("ul", { class: "mini-list" });
-    var trail = C.trailFor(u.cargo, u.unit).required;
+    var trail = C.trailFor(u.cargo, C.unitsOf(u)).required;
     C.all().forEach(function (c) {
       var pct = C.percent(p, c);
       if (!pct && trail.indexOf(c.id) < 0) return;
@@ -14095,7 +14148,7 @@ MA.views.studio = function () {
     t.appendChild(el("tbody", null, courses.map(function (c) {
       var audience = users.filter(function (u) {
         return u.onboarded && (c.target.cargos || []).indexOf(u.cargo) >= 0 &&
-          (!(c.target.units && c.target.units.length) || c.target.units.indexOf(u.unit) >= 0);
+          (!(c.target.units && c.target.units.length) || MA.catalog.unitsOf(u).some(function (x) { return c.target.units.indexOf(x) >= 0; }));
       });
       var done = audience.filter(function (u) { return prog[u.uid] && prog[u.uid].courses && prog[u.uid].courses[c.id] && prog[u.uid].courses[c.id].completedAt; }).length;
       var lessons = U.sum(c.modules, function (m) { return m.lessons.length; });
